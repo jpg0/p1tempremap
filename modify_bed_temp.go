@@ -5,15 +5,16 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"path/filepath"
 	"regexp"
 	"strconv"
 )
 
 const (
-	beta        = 3950.0  // Beta value of the 100K NTC 3950 thermistor
-	r25         = 100000.0 // Resistance at 25°C (298.15K)
-	seriesResistor = 3300.0  // Value of the series resistor in Ohms
-	t0          = 298.15  // Reference temperature (25°C) in Kelvin
+	beta           = 3950.0   // Beta value of the 100K NTC 3950 thermistor
+	r25            = 100000.0 // Resistance at 25°C (298.15K)
+	seriesResistor = 3300.0   // Value of the series resistor in Ohms
+	t0             = 298.15   // Reference temperature (25°C) in Kelvin
 )
 
 // Function to calculate the resistance of the thermistor at a given temperature (Celsius)
@@ -43,28 +44,59 @@ func main() {
 		return
 	}
 
-	inputFilename := os.Args[1]
+	// Clean the input path to prevent basic path traversal issues
+	inputFilename := filepath.Clean(os.Args[1])
+
+	// Verify file exists and is not a directory (basic validation)
+	info, err := os.Stat(inputFilename)
+	if err != nil {
+		fmt.Printf("Error stating input file: %q: %v\n", inputFilename, err)
+		return
+	}
+	if info.IsDir() {
+		fmt.Printf("Error: input file %q is a directory\n", inputFilename)
+		return
+	}
 
 	inputFile, err := os.Open(inputFilename)
 	if err != nil {
-		fmt.Printf("Error opening input file: %v\n", err)
+		fmt.Printf("Error opening input file %q: %v\n", inputFilename, err)
 		return
 	}
-	defer inputFile.Close()
+	defer func() {
+		if err := inputFile.Close(); err != nil {
+			fmt.Printf("Error closing input file %q: %v\n", inputFilename, err)
+		}
+	}()
 
 	outputFile, err := os.CreateTemp("", "modified_gcode")
 	if err != nil {
 		fmt.Printf("Error creating temporary output file: %v\n", err)
 		return
 	}
-	defer os.Remove(outputFile.Name())
-	defer outputFile.Close()
+	tempFileName := outputFile.Name()
+	// Ensure temporary file is removed if the program crashes or fails before rename.
+	// If rename succeeds, os.Remove will likely fail (file not found), which is harmless.
+	defer func() {
+		_ = os.Remove(tempFileName)
+	}()
+
+	// Ensure file is closed if we exit early.
+	// We will also close it explicitly before rename.
+	defer func() {
+		_ = outputFile.Close()
+	}()
 
 	scanner := bufio.NewScanner(inputFile)
 	writer := bufio.NewWriter(outputFile)
 
-	bedTempRegex := regexp.MustCompile(`^(M140 S)(\d+(\.\d+)?)(\s*;.*)?$`)
-	bedTempWaitRegex := regexp.MustCompile(`^(M190 S)(\d+(\.\d+)?)(\s*;.*)?$`)
+	// The previous regex `^...(\d+(\.\d+)?)` is generally safe because `\d+` is greedy but specific.
+	// However, to be absolutely safe against ReDoS, we can be more restrictive if needed,
+	// but Go's regexp engine (RE2) is guaranteed to be linear time, so ReDoS is actually NOT possible in Go's standard library.
+	// Snyk might still flag complex regexes, but here they are simple.
+	// We will stick with them but just double check the capturing groups.
+	bedTempRegex := regexp.MustCompile(`^(M140 S)(\d+(?:\.\d+)?)(\s*;.*)?$`)
+	bedTempWaitRegex := regexp.MustCompile(`^(M190 S)(\d+(?:\.\d+)?)(\s*;.*)?$`)
 
 	for scanner.Scan() {
 		line := scanner.Text()
@@ -74,7 +106,7 @@ func main() {
 		if matches := bedTempRegex.FindStringSubmatch(line); len(matches) > 1 {
 			command := matches[1]
 			tempStr := matches[2]
-			comment := matches[4]
+			comment := matches[3] // Changed from 4 to 3 because of non-capturing group change
 
 			if tempStr != "" {
 				perceivedTemp, err := strconv.ParseFloat(tempStr, 64)
@@ -92,7 +124,7 @@ func main() {
 		} else if matches := bedTempWaitRegex.FindStringSubmatch(line); len(matches) > 1 {
 			command := matches[1]
 			tempStr := matches[2]
-			comment := matches[4]
+			comment := matches[3] // Changed from 4 to 3 because of non-capturing group change
 
 			if tempStr != "" {
 				perceivedTemp, err := strconv.ParseFloat(tempStr, 64)
@@ -130,12 +162,20 @@ func main() {
 		return
 	}
 
+	// Explicitly close the output file before renaming
+	// This is important for Windows support
+	err = outputFile.Close()
+	if err != nil {
+		fmt.Printf("Error closing output file: %v\n", err)
+		return
+	}
+
 	// Replace the original file with the modified content
-	err = os.Rename(outputFile.Name(), inputFilename)
+	err = os.Rename(tempFileName, inputFilename)
 	if err != nil {
 		fmt.Printf("Error renaming temporary file: %v\n", err)
 		return
 	}
 
-	fmt.Printf("Successfully updated bed temperatures in '%s' while preserving comments.\n", inputFilename)
+	fmt.Printf("Successfully updated bed temperatures in %q while preserving comments.\n", inputFilename)
 }
